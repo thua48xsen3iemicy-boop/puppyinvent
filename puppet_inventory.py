@@ -303,7 +303,15 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
   <button type="button" id="saveRooms" class="reset">Применить</button>
   <span id="roomStatus" role="status"></span>
 </details>
-<div class="stats"><span id="count" role="status"></span><span id="skipped"></span></div>
+<div class="stats" role="status">
+  <span id="count"></span>
+  <span id="monitorCount"></span>
+  <span id="diskCount"></span>
+  <span id="printerCount" title="Сумма очередей CUPS и USB-принтеров по узлам. Один принтер может встречаться несколько раз."></span>
+  <span id="gpuCount"></span>
+  <span id="usbCount"></span>
+  <span id="skipped"></span>
+</div>
 <div class="scroll" tabindex="0" aria-label="Таблица устройств">
   <table>
     <thead><tr>
@@ -573,23 +581,34 @@ const sortValue = {
 
 function refresh() {
   const words = normalize(query.value).trim().split(/\s+/).filter(Boolean);
+  let monitors = 0, disks = 0, printers = 0, gpu = 0, usb = 0;
   const visible = nodes.filter(node => {
     if (room.value && node.room !== room.value) return false;
     if (category.value === "academic" ? node.role === "staff" :
         category.value && category.value !== node.role) return false;
     if (!words.every(word => node.search.includes(word))) return false;
     if (cpu.value && !node.cpu.includes(cpu.value)) return false;
-    if (monitorModel.value && !node.monitors.some(line => modelKey(screenModel(line)) === monitorModel.value)) return false;
-    if ((disk.value || diskModel.value) && !node.disks.some(item =>
-      (!disk.value || (item.type || "unknown") === disk.value) &&
-      (!diskModel.value || modelKey(item.model) === diskModel.value))) return false;
     if (printer.value === "none" && (node.printer_status !== "ok" || node.devices.length)) return false;
     if (printer.value === "missing" && node.printer_status === "ok") return false;
-    if (connection.value || printerModel.value || printer.value === "any" || printer.value === "mfp") {
-      return node.devices.some(item => (!connection.value || item.connection === connection.value) &&
-        (!printerModel.value || modelKey(item.model) === printerModel.value) &&
-        (printer.value !== "mfp" || item.mfp));
-    }
+    const screens = node.monitors.filter(line =>
+      !monitorModel.value || modelKey(screenModel(line)) === monitorModel.value).length;
+    if (monitorModel.value && !screens) return false;
+    const drives = node.disks.filter(item =>
+      (!disk.value || (item.type || "unknown") === disk.value) &&
+      (!diskModel.value || modelKey(item.model) === diskModel.value)).length;
+    if ((disk.value || diskModel.value) && !drives) return false;
+    const devices = node.devices.filter(item =>
+      (!connection.value || item.connection === connection.value) &&
+      (!printerModel.value || modelKey(item.model) === printerModel.value) &&
+      (printer.value !== "mfp" || item.mfp)).length;
+    if (!devices && (connection.value || printerModel.value ||
+        printer.value === "any" || printer.value === "mfp")) return false;
+
+    monitors += screens;
+    disks += drives;
+    printers += devices;
+    gpu += node.gpu.length;
+    usb += node.usb.length;
     return true;
   });
   visible.sort((a,b) => {
@@ -605,6 +624,11 @@ function refresh() {
   for (const node of visible) renderNode(fragment, node);
   element("rows").replaceChildren(fragment);
   element("count").textContent = "Показано узлов: " + visible.length + " из " + nodes.length;
+  element("monitorCount").textContent = "Мониторов: " + monitors;
+  element("diskCount").textContent = "Дисков: " + disks;
+  element("printerCount").textContent = "Записей о принтерах и МФУ: " + printers;
+  element("gpuCount").textContent = "GPU: " + gpu;
+  element("usbCount").textContent = "USB: " + usb;
   element("empty").hidden = Boolean(visible.length);
   element("empty").textContent = nodes.length ? "По выбранным условиям узлы не найдены." : "В кэше нет доступных файлов фактов.";
 }
