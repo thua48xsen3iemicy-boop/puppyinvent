@@ -1,0 +1,310 @@
+# Блок для манифеста группы. Заменяет прежние объявления каталогов и сборщика.
+if $facts['kernel'] == 'Linux' {
+  file { '/etc/facter':
+    ensure => directory,
+  }
+
+  file { '/etc/facter/facts.d':
+    ensure  => directory,
+    require => File['/etc/facter'],
+  }
+
+  file { '/etc/facter/facts.d/hardware_inventory.sh':
+    ensure  => file,
+    require => File['/etc/facter/facts.d'],
+    owner   => 'root',
+    group   => 'root',
+    mode    => '0755',
+    content => @(COLLECTOR),
+#!/usr/bin/python3
+import ipaddress
+import json
+import os
+import pwd
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+USB_SYSFS = Path("/sys/bus/usb/devices")
+CUPS_PPD = Path("/etc/cups/ppd")
+NETWORK_SCHEMES = {"ipp", "ipps", "socket", "lpd", "smb", "http", "https"}
+LOCAL_FILESYSTEMS = {"btrfs", "bcachefs", "ext2", "ext3", "ext4", "f2fs", "jfs",
+                     "nilfs2", "reiserfs", "tmpfs", "xfs", "zfs"}
+USER_CLASSES = {"user", "user-early", "user-light", "user-early-light"}
+
+ENVIRONMENT = os.environ.copy()
+ENVIRONMENT.update(PATH="/usr/bin:/usr/sbin:/bin:/sbin", LC_ALL="C")
+
+
+def run(*arguments):
+    return subprocess.run(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace", env=ENVIRONMENT, timeout=4)
+
+
+def command_lines(*arguments):
+    try:
+        result = run(*arguments)
+        return [line for line in result.stdout.splitlines() if line] if result.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def user_fact(account, source):
+    return {"login": account.pw_name, "gecos": account.pw_gecos.partition(",")[0].strip(),
+            "source": source}
+
+
+def graphical_user(minimum_uid):
+    sessions = command_lines("loginctl", "--no-pager", "--no-legend", "list-sessions")
+    ids = [line.split()[0] for line in sessions if line.split()]
+    if not ids:
+        return {}
+    fields = ("Id", "User", "Class", "Type", "Active", "Remote", "Seat", "Service", "TimestampMonotonic")
+    properties = ["--property=" + name for name in fields]
+    output = command_lines("loginctl", "--no-pager", "--all", *properties,
+                           "show-session", "--", *ids)
+    # loginctl печатает объект для каждой сессии. Поля идут в порядке D-Bus.
+    sessions = [{}]
+    for line in output:
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key in sessions[-1]:
+            sessions.append({})
+        sessions[-1][key] = value
+
+    candidates = []
+    for session in sessions:
+        if session.get("Class") not in USER_CLASSES or session.get("Active") != "yes":
+            continue
+        is_xrdp = session.get("Service") == "xrdp-sesman"
+        if session.get("Type") not in {"x11", "wayland"} and not is_xrdp:
+            continue
+        try:
+            uid = int(session["User"])
+        except (KeyError, ValueError):
+            continue
+        if uid < minimum_uid or uid in {0, 65534}:
+            continue
+        remote = is_xrdp or session.get("Remote") == "yes"
+        priority = 0 if remote else 2 if session.get("Seat") else 1
+        timestamp = session.get("TimestampMonotonic", "")
+        started = int(timestamp) if timestamp.isdecimal() else 0
+        candidates.append((priority, started, uid, remote))
+
+    for _, _, uid, remote in sorted(candidates, reverse=True):
+        try:
+            account = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        return user_fact(account, "graphical_remote" if remote else "graphical")
+    return {}
+
+
+def newest_local_home(home, minimum_uid):
+    mounts = {}
+    for line in read(Path("/proc/self/mountinfo")).splitlines():
+        options, separator, filesystem = line.partition(" - ")
+        if not separator:
+            continue
+        mountpoint = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), options.split()[4])
+        mounts[Path(mountpoint)] = filesystem.split()[0]
+
+    def is_local(path):
+        for parent in (path, *path.parents):
+            if parent in mounts:
+                return mounts[parent] in LOCAL_FILESYSTEMS
+        return False
+
+    root = home.resolve()
+    if not is_local(root):
+        return {}
+
+    candidates = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            path = root / entry.name
+            if not is_local(path):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if info.st_uid >= minimum_uid and info.st_uid not in {0, 65534}:
+                candidates.append((info.st_mtime_ns, entry.name, info.st_uid))
+
+    for modified, login, uid in sorted(candidates, reverse=True):
+        try:
+            account = pwd.getpwnam(login)
+        except KeyError:
+            continue
+        if account.pw_uid != uid or Path(account.pw_dir) not in {home / login, root / login}:
+            continue
+        fact = user_fact(account, "home_mtime")
+        fact["home_mtime"] = datetime.fromtimestamp(modified / 10**9, timezone.utc).isoformat(timespec="seconds")
+        return fact
+    return {}
+
+
+def workstation_user():
+    minimum = re.search(r"^\s*UID_MIN\s+(\d+)", read(Path("/etc/login.defs")), re.M)
+    minimum_uid = int(minimum[1]) if minimum else 1000
+    try:
+        return graphical_user(minimum_uid) or newest_local_home(Path("/home"), minimum_uid)
+    except (OSError, RuntimeError):
+        return {}
+
+
+def usb_printers():
+    interfaces = USB_SYSFS.glob("*:*")
+    devices = set()
+    for interface in interfaces:
+        if read(interface / "bInterfaceClass").lower() == "07":
+            devices.add(interface.name.split(":", 1)[0])
+
+    printers = []
+    for name in sorted(devices):
+        device = USB_SYSFS / name
+        manufacturer = read(device / "manufacturer")
+        product = read(device / "product")
+        label = product
+        if manufacturer and not product.casefold().startswith(manufacturer.casefold()):
+            label = " ".join(filter(None, (manufacturer, product)))
+        if not label:
+            identifiers = ":".join(filter(None, (read(device / "idVendor"), read(device / "idProduct"))))
+            label = "USB " + (identifiers or name)
+        printers.append(label)
+    return printers
+
+
+def local_host(host):
+    if not host:
+        return False
+    if host.rstrip(".").lower() in {"localhost", "localhost.localdomain"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def connection(uri, backend):
+    if backend == "usb" or re.match(r"^hp(?:fax)?:/usb/", uri, re.I):
+        return "usb"
+    if re.match(r"^hp(?:fax)?:/net/", uri, re.I):
+        return "network"
+    if backend == "dnssd":
+        return "discovery"
+    if backend in NETWORK_SCHEMES:
+        try:
+            host = urlsplit(uri).hostname
+        except ValueError:
+            host = None
+        if host:
+            return "local" if local_host(host) else "network"
+    if backend in {"serial", "parallel", "bluetooth"}:
+        return "local"
+    if backend in {"file", "cups-pdf", "pdf"}:
+        return "virtual"
+    return "unknown"
+
+
+def printer_model(queue, uri, backend, link):
+    if link == "usb":
+        if backend == "usb":
+            address = uri.split("://", 1)[-1].partition("?")[0]
+        else:
+            address = uri.split(":/usb/", 1)[-1].partition("?")[0]
+        model = unquote(address.replace("/", " ")).strip()
+        if model:
+            return model, "usb_uri"
+
+    ppd = CUPS_PPD / (queue + ".ppd")
+    match = re.search(r'^\*NickName:\s*"([^"\r\n]+)"', read(ppd), re.M)
+    return (match.group(1), "ppd") if match else ("", "")
+
+
+def cups_queues():
+    server = "/run/cups/cups.sock" if Path("/run/cups/cups.sock").is_socket() else "localhost"
+    try:
+        result = run("lpstat", "-h", server, "-v")
+    except FileNotFoundError:
+        return "missing_lpstat", []
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable", []
+
+    if result.returncode != 0:
+        status = "ok" if "No destinations added" in result.stderr else "unavailable"
+        return status, []
+
+    queues = []
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"device for ([^/\s]+):\s*(\S.*)", line)
+        if not match:
+            continue
+        queue, uri = match.groups()
+        backend = uri.partition(":")[0].lower() if ":" in uri else ""
+        link = connection(uri, backend)
+        model, source = printer_model(queue, uri, backend, link)
+        queues.append({"queue": queue, "backend": backend, "connection": link,
+                       "model": model, "model_source": source})
+    return "ok", queues
+
+
+def monitors():
+    result = []
+    generic = {"VGA", "HDMI", "HDMI1", "HDMI2", "DP", "DISPLAYPORT", "DVI",
+               "MONITOR", "LCD", "LCD MONITOR", "DIGITAL", "ANALOG", "DEFAULT", "UNKNOWN"}
+    for path in sorted(Path("/sys/class/drm").glob("card*-*/status")):
+        if read(path) != "connected":
+            continue
+        port = re.sub(r"^card\d+-", "", path.parent.name)
+        model = "Unknown"
+        try:
+            data = (path.parent / "edid").read_bytes()[:128]
+        except OSError:
+            data = b""
+        if (len(data) == 128 and data[:8] == bytes.fromhex("00ffffffffffff00")
+                and sum(data) % 256 == 0):
+            code = int.from_bytes(data[8:10], "big")
+            vendor = "".join(chr(64 + ((code >> shift) & 31)) for shift in (10, 5, 0))
+            product = int.from_bytes(data[10:12], "little")
+            model = f"{vendor}-{product:04X}"
+            for i in range(54, 126, 18):
+                if data[i:i+5] != bytes.fromhex("000000fc00"):
+                    continue
+                name = data[i+5:i+18].split(b"\n")[0].strip(b" \x00").decode("ascii", "replace")
+                if not name:
+                    continue
+                if name.upper() not in generic:
+                    model = name
+                elif data[21] and data[22]:
+                    diagonal = (data[21] ** 2 + data[22] ** 2) ** 0.5 / 2.54
+                    model += f' {diagonal:.1f}"'
+                break
+        result.append(f"{model} [{port}]")
+    return result
+
+
+status, printers = cups_queues()
+gpu = [line for line in command_lines("lspci", "-nn")
+       if re.search(r" (?:VGA compatible controller|3D controller|Display controller) \[", line)]
+print(json.dumps({"hardware_inventory": {
+    "monitors": monitors(),
+    "gpu": gpu, "usb": command_lines("lsusb"), "usb_printers": usb_printers(),
+    "cups_status": status, "printers": printers,
+}, "workstation_user": workstation_user()}))
+COLLECTOR
+  }
+}
