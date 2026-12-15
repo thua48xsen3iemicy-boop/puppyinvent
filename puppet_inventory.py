@@ -261,6 +261,10 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
 .empty{padding:25px;text-align:center;color:var(--muted)}
 @media(max-width:1050px){.filters{grid-template-columns:repeat(3,minmax(0,1fr))}.search{grid-column:span 2}}
 @media(max-width:580px){.filters{grid-template-columns:repeat(2,minmax(0,1fr))}.search{grid-column:1/-1}}
+#rooms{margin-top:14px}
+#rooms textarea{display:block;width:100%;max-width:32rem;background:var(--panel);color:var(--text);font:inherit;border:1px solid var(--line);border-radius:8px;padding:9px}
+#rooms button{width:auto;display:inline-block;margin-right:10px}
+.teacher{color:#ffd484}
 </style>
 </head>
 <body>
@@ -274,6 +278,14 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
 <p id="ackStatus" role="status" class="muted" hidden></p>
 <div class="filters">
   <label class="search">Поиск по всем полям<input id="query" type="search" placeholder="Например, i5-8500, Samsung или МФУ" autocomplete="off"></label>
+  <label>Категория<select id="category">
+    <option value="">Все компьютеры</option>
+    <option value="staff">Сотрудники</option>
+    <option value="academic">Студенты и преподаватели</option>
+    <option value="student">Студенты</option>
+    <option value="teacher">Преподаватели</option>
+  </select></label>
+  <label>Кабинет<select id="room"><option value="">Все кабинеты</option></select></label>
   <label>Модель CPU<select id="cpu"><option value="">Все модели</option></select></label>
   <label>Диск<select id="disk"><option value="">Все типы</option><option>SSD</option><option>HDD</option><option value="unknown">Тип неизвестен</option></select></label>
   <label>Модель диска<select id="diskModel"><option value="">Все модели</option></select></label>
@@ -283,6 +295,14 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
   <label>Модель монитора<select id="monitorModel"><option value="">Все модели</option></select></label>
   <button id="reset" class="reset" type="button">Сбросить</button>
 </div>
+<details id="rooms">
+  <summary>Настроить учебные кабинеты</summary>
+  <p class="muted">По одному коду на строку. После пробела можно добавить название. Список хранится в этом браузере.</p>
+  <p class="muted">Для K33 компьютеры K33-1, K33-2 и далее относятся к студентам. Суффикс -T всегда означает преподавателя. Остальные компьютеры относятся к сотрудникам.</p>
+  <label>Коды и названия<textarea id="roomList" rows="4" placeholder="K33 Кабинет 3&#10;K44 Кабинет 4"></textarea></label>
+  <button type="button" id="saveRooms" class="reset">Применить</button>
+  <span id="roomStatus" role="status"></span>
+</details>
 <div class="stats"><span id="count" role="status"></span><span id="skipped"></span></div>
 <div class="scroll" tabindex="0" aria-label="Таблица устройств">
   <table>
@@ -312,8 +332,51 @@ const connectionNames = {
 const dateFormat = new Intl.DateTimeFormat("ru", {dateStyle:"short", timeStyle:"short"});
 const collator = new Intl.Collator("ru", {numeric:true, sensitivity:"base"});
 const normalize = value => String(value ?? "").toLowerCase().replace(/ё/g,"е");
-const controls = ["query","cpu","disk","connection","printer","diskModel","printerModel","monitorModel"].map(element);
-const [query, cpu, disk, connection, printer, diskModel, printerModel, monitorModel] = controls;
+const controls = ["query","cpu","disk","connection","printer","diskModel","printerModel","monitorModel","category","room"].map(element);
+const [query, cpu, disk, connection, printer, diskModel, printerModel, monitorModel, category, room] = controls;
+
+const roomKey = "puppyinvent.rooms.v1";
+const roomList = element("roomList");
+const roomStatus = element("roomStatus");
+const roles = {teacher:"Преподаватель", student:"Студент", staff:"Сотрудник"};
+
+function applyRooms() {
+  const rooms = new Map();
+  for (const line of roomList.value.split("\n")) {
+    if (!line.trim()) continue;
+    const [code, ...title] = line.trim().split(/\s+/);
+    const key = code.toUpperCase().replace(/^К/, "K");
+    if (!/^K[A-Z0-9]+$/.test(key) || rooms.has(key)) {
+      roomStatus.textContent = "Проверьте код или повтор: " + code;
+      return false;
+    }
+    rooms.set(key, title.length ? key + " · " + title.join(" ") : key);
+  }
+  const selected = room.value;
+  room.options.length = 1;
+  for (const [key, label] of rooms) room.add(new Option(label, key));
+  room.value = rooms.has(selected) ? selected : "";
+  for (const node of nodes) {
+    const host = node.name.split(".")[0].toUpperCase();
+    const [key, seat, extra] = host.split("-");
+    node.role = host.endsWith("-T") ? "teacher"
+      : rooms.has(key) && extra === undefined && /^\d+$/.test(seat) ? "student" : "staff";
+    node.room = node.role !== "staff" && rooms.has(key) ? key : "";
+    node.roomLabel = rooms.get(node.room);
+  }
+  return true;
+}
+
+element("saveRooms").addEventListener("click", () => {
+  if (!applyRooms()) return;
+  refresh();
+  try {
+    localStorage.setItem(roomKey, roomList.value);
+    roomStatus.textContent = "Сохранено в этом браузере";
+  } catch {
+    roomStatus.textContent = "Применено до перезагрузки страницы. Хранилище браузера недоступно.";
+  }
+});
 const cpuModels = new Map();
 
 for (const node of nodes) {
@@ -436,6 +499,8 @@ function renderRamAlerts() {
 function renderNode(body, node) {
   const row = put(body, "tr");
   const host = put(row, "td", node.name);
+  put(host, "div", [roles[node.role], node.roomLabel].filter(Boolean).join(" · "),
+      node.role === "teacher" ? "workstation-user teacher" : "workstation-user muted");
   const user = node.workstation_user;
   if (user?.login) {
     const line = put(host, "div", [user.login, user.gecos].filter(Boolean).join(" · "), "workstation-user");
@@ -509,6 +574,9 @@ const sortValue = {
 function refresh() {
   const words = normalize(query.value).trim().split(/\s+/).filter(Boolean);
   const visible = nodes.filter(node => {
+    if (room.value && node.room !== room.value) return false;
+    if (category.value === "academic" ? node.role === "staff" :
+        category.value && category.value !== node.role) return false;
     if (!words.every(word => node.search.includes(word))) return false;
     if (cpu.value && !node.cpu.includes(cpu.value)) return false;
     if (monitorModel.value && !node.monitors.some(line => modelKey(screenModel(line)) === monitorModel.value)) return false;
@@ -556,6 +624,13 @@ for (const button of sortButtons) button.addEventListener("click", () => {
   button.parentElement.setAttribute("aria-sort", sortDirection === 1 ? "ascending" : "descending");
   refresh();
 });
+roomList.value = "K33 Кабинет 3\nK44 Кабинет 4";
+try {
+  roomList.value = localStorage.getItem(roomKey) ?? roomList.value;
+} catch {
+  roomStatus.textContent = "Хранилище браузера недоступно.";
+}
+applyRooms();
 renderRamAlerts();
 refresh();
 </script>
