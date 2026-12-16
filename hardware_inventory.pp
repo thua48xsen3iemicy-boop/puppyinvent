@@ -337,39 +337,110 @@ def cups_queues():
     return "ok", queues
 
 
-def monitors():
-    result = []
+def monitor_model(data):
+    data = data[:128]
+    model = "Unknown"
     generic = {"VGA", "HDMI", "HDMI1", "HDMI2", "DP", "DISPLAYPORT", "DVI",
                "MONITOR", "LCD", "LCD MONITOR", "DIGITAL", "ANALOG", "DEFAULT", "UNKNOWN"}
-    for path in sorted(Path("/sys/class/drm").glob("card*-*/status")):
+    if (len(data) == 128 and data[:8] == bytes.fromhex("00ffffffffffff00")
+            and sum(data) % 256 == 0):
+        code = int.from_bytes(data[8:10], "big")
+        vendor = "".join(chr(64 + ((code >> shift) & 31)) for shift in (10, 5, 0))
+        product = int.from_bytes(data[10:12], "little")
+        model = f"{vendor}-{product:04X}"
+        for i in range(54, 126, 18):
+            if data[i:i+5] != bytes.fromhex("000000fc00"):
+                continue
+            name = data[i+5:i+18].split(b"\n")[0].strip(b" \x00").decode("ascii", "replace")
+            if not name:
+                continue
+            if name.upper() not in generic:
+                model = name
+            elif data[21] and data[22]:
+                diagonal = (data[21] ** 2 + data[22] ** 2) ** 0.5 / 2.54
+                model += f' {diagonal:.1f}"'
+            break
+    return model
+
+
+def xrandr_monitors():
+    env = dict(ENVIRONMENT, DISPLAY=":0", XAUTHORITY="/var/run/lightdm/root/:0")
+    try:
+        result = subprocess.run(["xrandr", "--props"], env=env, timeout=4,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode:
+        return {}
+
+    outputs = {}
+    port = None
+    reading = False
+    for line in result.stdout.splitlines():
+        if line and not line[0].isspace():
+            match = re.match(r"(\S+)\s+connected\b", line)
+            port = match[1] if match else None
+            reading = False
+            if port:
+                outputs[port] = "Unknown"
+        elif port and line.strip() == "EDID:":
+            reading = True
+            block = bytearray()
+        elif reading:
+            if not re.fullmatch(r"[0-9a-fA-F]{32}", line.strip()):
+                reading = False
+                continue
+            block.extend(bytes.fromhex(line))
+            if len(block) == 128:
+                outputs[port] = monitor_model(bytes(block))
+                reading = False
+    return outputs
+
+
+def connector_type(port):
+    return re.sub(r"-\d+$", "", port).replace("HDMI-A", "HDMI")
+
+
+def monitors(root=Path("/sys/class/drm")):
+    screens = []
+    for path in sorted(root.glob("card*-*/status")):
         if read(path) != "connected":
             continue
         port = re.sub(r"^card\d+-", "", path.parent.name)
-        model = "Unknown"
         try:
-            data = (path.parent / "edid").read_bytes()[:128]
+            data = (path.parent / "edid").read_bytes()
         except OSError:
             data = b""
-        if (len(data) == 128 and data[:8] == bytes.fromhex("00ffffffffffff00")
-                and sum(data) % 256 == 0):
-            code = int.from_bytes(data[8:10], "big")
-            vendor = "".join(chr(64 + ((code >> shift) & 31)) for shift in (10, 5, 0))
-            product = int.from_bytes(data[10:12], "little")
-            model = f"{vendor}-{product:04X}"
-            for i in range(54, 126, 18):
-                if data[i:i+5] != bytes.fromhex("000000fc00"):
-                    continue
-                name = data[i+5:i+18].split(b"\n")[0].strip(b" \x00").decode("ascii", "replace")
-                if not name:
-                    continue
-                if name.upper() not in generic:
-                    model = name
-                elif data[21] and data[22]:
-                    diagonal = (data[21] ** 2 + data[22] ** 2) ** 0.5 / 2.54
-                    model += f' {diagonal:.1f}"'
-                break
-        result.append(f"{model} [{port}]")
-    return result
+        screens.append((port, monitor_model(data)))
+
+    if not screens:
+        screens = list(xrandr_monitors().items())
+    elif any(model == "Unknown" for _, model in screens):
+        outputs = xrandr_monitors()
+        # NVIDIA может называть DVI-D-1 и HDMI-A-1 как DVI-D-0 и HDMI-0.
+        # При нескольких однотипных выходах не угадываем порядок портов.
+        missing = {connector_type(p) for p, model in screens if model == "Unknown"}
+        for kind in missing:
+            indices = [i for i, (p, _) in enumerate(screens) if connector_type(p) == kind]
+            candidates = [p for p in outputs if connector_type(p) == kind]
+            if len(indices) != len(candidates):
+                continue
+            ports = [screens[i][0] for i in indices]
+            if sorted(ports) == sorted(candidates):
+                for i in indices:
+                    port, model = screens[i]
+                    if model == "Unknown":
+                        screens[i] = (port, outputs[port])
+            elif len(indices) == 1:
+                screens[indices[0]] = (ports[0], outputs[candidates[0]])
+            elif (all(screens[i][1] == "Unknown" for i in indices)
+                  and all(outputs[p] != "Unknown" for p in candidates)):
+                # Используем имена XRandR вместе с моделями, без привязки к номерам DRM.
+                for i, port in zip(indices, candidates):
+                    screens[i] = (port, outputs[port])
+
+    return [f"{model} [{port}]" for port, model in screens]
 
 
 status, printers = cups_queues()
