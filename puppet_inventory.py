@@ -67,9 +67,7 @@ def read_printers(inventory):
             match = re.fullmatch(r"(.+?)\s+\[([^\]]+)\]\s*(.*)", line)
             if match:
                 queue, backend, model = match.groups()
-                link = "usb" if backend == "usb" else "unknown"
-                rows.append({"queue": queue, "backend": backend, "model": model,
-                             "connection": link})
+                rows.append({"queue": queue, "backend": backend, "model": model})
 
     printers = []
     for row in rows:
@@ -78,9 +76,28 @@ def read_printers(inventory):
         if not queue:
             continue
         model = "" if model == "-" else model
-        connection = clean(raw.get("connection")) or ("usb" if backend == "usb" else "unknown")
+        backend = backend.lower()
+        connection = clean(raw.get("connection")) or "unknown"
+        if connection == "usb" or backend == "usb":
+            continue
+        if connection == "unknown":
+            if backend in {"hp", "hpfax"}:
+                # Early facts cannot distinguish local HPLIP queues from network ones.
+                continue
+            if backend in {"socket", "ipp", "ipps", "lpd", "http", "https", "smb"}:
+                connection = "network"
+            elif backend == "dnssd":
+                connection = "discovery"
+        reachable = raw.get("reachable")
         printers.append({"queue": queue, "model": model, "backend": backend,
-                         "model_source": clean(raw.get("model_source")), "connection": connection, "mfp": bool(MFP.search(f"{queue} {model}".replace("_", " ")))})
+                         "model_source": clean(raw.get("model_source")), "connection": connection,
+                         "host": clean(raw.get("host")), "port": raw.get("port"),
+                         "reachable": reachable if type(reachable) is bool else None})
+    for model in lines(inventory.get("usb_printers")):
+        printers.append({"queue": "", "model": model, "backend": "usb", "connection": "usb"})
+    for item in printers:
+        label = f"{item['queue']} {item['model']}".replace("_", " ")
+        item["mfp"] = bool(MFP.search(label))
     return printers
 
 
@@ -127,7 +144,6 @@ def read_inventory(directory):
             "disks": read_disks(facts),
             "printers": printers,
             "printer_status": printer_status,
-            "usb_printers": lines(hardware.get("usb_printers")),
             "monitors": lines(hardware.get("monitors")),
             "gpu": lines(hardware.get("gpu")),
             "usb": lines(hardware.get("usb")),
@@ -290,6 +306,7 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
   <label>Диск<select id="disk"><option value="">Все типы</option><option>SSD</option><option>HDD</option><option value="unknown">Тип неизвестен</option></select></label>
   <label>Модель диска<select id="diskModel"><option value="">Все модели</option></select></label>
   <label>Подключение<select id="connection"><option value="">Все подключения</option><option value="network">Сетевое</option><option value="usb">Локальное USB</option><option value="local">Локальная служба / порт</option><option value="discovery">Обнаружение DNS-SD</option><option value="virtual">Виртуальное</option><option value="unknown">Не определено</option></select></label>
+  <label>Доступность сетевых принтеров<select id="availability"><option value="">Все</option><option value="up">Доступные</option><option value="down">Недоступные</option><option value="unknown">Доступность неизвестна</option></select></label>
   <label>Принтеры и МФУ<select id="printer"><option value="">Все узлы</option><option value="any">Есть принтер</option><option value="mfp">Есть распознанное МФУ</option><option value="none">Нет очередей и USB-принтеров</option><option value="missing">Нет данных</option></select></label>
   <label>Модель принтера / МФУ<select id="printerModel"><option value="">Все модели</option></select></label>
   <label>Модель монитора<select id="monitorModel"><option value="">Все модели</option></select></label>
@@ -307,7 +324,7 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
   <span id="count"></span>
   <span id="monitorCount"></span>
   <span id="diskCount"></span>
-  <span id="printerCount" title="Сумма очередей CUPS и USB-принтеров по узлам. Один принтер может встречаться несколько раз."></span>
+  <span id="printerCount" title="Очереди CUPS без USB и физически подключённые USB-принтеры."></span>
   <span id="gpuCount"></span>
   <span id="usbCount"></span>
   <span id="skipped"></span>
@@ -333,6 +350,12 @@ details ul{margin:0;padding-left:1.2em;overflow-wrap:anywhere}
 const element = id => document.getElementById(id);
 const {nodes, skipped, ramAlerts, acknowledgement} = JSON.parse(element("inventory").textContent);
 const pendingRam = new Map(ramAlerts.map(alert => [alert.node, alert]));
+const printerStates = {
+  up:["🟢", "TCP-соединение установлено. Готовность к печати не проверялась"],
+  down:["🔴", "Не удалось установить TCP-соединение"],
+  unknown:["⚪", "Доступность неизвестна"],
+  usb:["🔵", "Обнаружено физическое USB-устройство"]
+};
 const connectionNames = {
   usb:"Локальное USB", network:"Сетевое", local:"Локальная служба / порт",
   discovery:"Обнаружение DNS-SD", virtual:"Виртуальное", unknown:"Не определено"
@@ -340,8 +363,8 @@ const connectionNames = {
 const dateFormat = new Intl.DateTimeFormat("ru", {dateStyle:"short", timeStyle:"short"});
 const collator = new Intl.Collator("ru", {numeric:true, sensitivity:"base"});
 const normalize = value => String(value ?? "").toLowerCase().replace(/ё/g,"е");
-const controls = ["query","cpu","disk","connection","printer","diskModel","printerModel","monitorModel","category","room"].map(element);
-const [query, cpu, disk, connection, printer, diskModel, printerModel, monitorModel, category, room] = controls;
+const controls = ["query","cpu","disk","connection","printer","diskModel","printerModel","monitorModel","category","room","availability"].map(element);
+const [query, cpu, disk, connection, printer, diskModel, printerModel, monitorModel, category, room, availability] = controls;
 
 const roomKey = "puppyinvent.rooms.v1";
 const roomList = element("roomList");
@@ -389,17 +412,20 @@ const cpuModels = new Map();
 
 for (const node of nodes) {
   for (const model of node.cpu) cpuModels.set(model, (cpuModels.get(model) || 0) + 1);
-  node.devices = node.printers.concat(node.usb_printers.map(model => ({
-    model, queue:"", backend:"usb", connection:"usb",
-    mfp:/\b(?:mfp|mfc|dcp|mf[\s-]*\d{2,}[a-z0-9]*|all[-_ ]in[-_ ]one|aio)\b/i.test(model)
-  })));
+  for (const item of node.printers) {
+    if (["network", "discovery"].includes(item.connection)) {
+      item.state = item.reachable === true ? "up" : item.reachable === false ? "down" : "unknown";
+    } else if (item.connection === "usb") {
+      item.state = "usb";
+    }
+    item.search = normalize([item.queue, item.model, item.backend, item.host, item.port,
+      connectionNames[item.connection], item.mfp ? "МФУ MFP" : ""].join(" "));
+  }
   node.date = dateFormat.format(new Date(node.updated));
   node.search = normalize([
     node.name, node.cpu.join(" "), node.threads, node.ram, node.date,
     node.workstation_user?.login, node.workstation_user?.gecos,
     node.disks.map(item => Object.values(item).join(" ")).join(" "),
-    node.devices.map(item => [item.queue, item.model, item.backend,
-      connectionNames[item.connection], item.mfp ? "МФУ MFP" : ""].join(" ")).join(" "),
     node.monitors.join(" "), node.gpu.join(" "), node.usb.join(" ")
   ].join(" "));
 }
@@ -427,7 +453,7 @@ function fillModelOptions(select, devicesFor) {
 }
 
 fillModelOptions(diskModel, node => node.disks);
-fillModelOptions(printerModel, node => node.devices);
+fillModelOptions(printerModel, node => node.printers);
 const screenModel = line => line.replace(/\s*\[[^\]]+\]$/, "").trim();
 fillModelOptions(monitorModel, node => node.monitors.map(line => ({model: screenModel(line)})));
 if (skipped) element("skipped").textContent = "Файлов не прочитано: " + skipped;
@@ -535,19 +561,25 @@ function renderNode(body, node) {
   if (node.virtual && node.disks.length) put(disks, "div", "Диски гостевой ОС", "muted");
 
   const printers = put(row, "td");
-  for (const item of node.devices) {
+  for (const item of node.printers) {
     const line = put(printers, "div", "", "item");
+    if (item.state) {
+      const [icon, hint] = printerStates[item.state];
+      const marker = put(line, "span", icon + " ");
+      marker.title = hint + " (последний сбор фактов агентом)";
+      marker.setAttribute("aria-label", marker.title);
+    }
     if (item.mfp) put(line, "span", "МФУ", "tag");
     const label = put(line, "span", item.model || item.queue);
     if (item.model_source === "ppd") label.title = "Модель указана в PPD очереди";
-    if (item.model_source === "usb_uri") label.title = "Модель из USB-адреса очереди";
     const source = item.queue && item.model !== item.queue ? item.queue : "";
     const mode = connectionNames[item.connection] || connectionNames.unknown;
     const backend = item.connection === "unknown" ? item.backend : "";
-    put(line, "div", [mode, backend, source, item.queue ? "" : "USB-устройство"]
+    const status = item.state === "unknown" ? "Доступность неизвестна" : "";
+    put(line, "div", [mode, item.host, status, backend, source]
       .filter(Boolean).join(" · "), "muted");
   }
-  if (!node.devices.length || node.printer_status !== "ok") {
+  if (!node.printers.length || node.printer_status !== "ok") {
     const status = {missing:"Факт о принтерах отсутствует", unavailable:"CUPS недоступен",
       missing_lpstat:"Команда lpstat отсутствует", ok:"Очередей CUPS и USB-принтеров нет"};
     put(printers, "div", status[node.printer_status] || "Данные о CUPS отсутствуют", "muted");
@@ -586,9 +618,9 @@ function refresh() {
     if (room.value && node.room !== room.value) return false;
     if (category.value === "academic" ? node.role === "staff" :
         category.value && category.value !== node.role) return false;
-    if (!words.every(word => node.search.includes(word))) return false;
+    const printerWords = words.filter(word => !node.search.includes(word));
     if (cpu.value && !node.cpu.includes(cpu.value)) return false;
-    if (printer.value === "none" && (node.printer_status !== "ok" || node.devices.length)) return false;
+    if (printer.value === "none" && (node.printer_status !== "ok" || node.printers.length)) return false;
     if (printer.value === "missing" && node.printer_status === "ok") return false;
     const screens = node.monitors.filter(line =>
       !monitorModel.value || modelKey(screenModel(line)) === monitorModel.value).length;
@@ -597,11 +629,13 @@ function refresh() {
       (!disk.value || (item.type || "unknown") === disk.value) &&
       (!diskModel.value || modelKey(item.model) === diskModel.value)).length;
     if ((disk.value || diskModel.value) && !drives) return false;
-    const devices = node.devices.filter(item =>
+    const devices = node.printers.filter(item =>
+      printerWords.every(word => item.search.includes(word)) &&
+      (!availability.value || item.state === availability.value) &&
       (!connection.value || item.connection === connection.value) &&
       (!printerModel.value || modelKey(item.model) === printerModel.value) &&
       (printer.value !== "mfp" || item.mfp)).length;
-    if (!devices && (connection.value || printerModel.value ||
+    if (!devices && (printerWords.length || availability.value || connection.value || printerModel.value ||
         printer.value === "any" || printer.value === "mfp")) return false;
 
     monitors += screens;

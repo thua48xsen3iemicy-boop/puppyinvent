@@ -22,10 +22,14 @@ import json
 import os
 import pwd
 import re
+import socket
 import subprocess
+import time
+from queue import Empty, Queue
+from threading import Thread
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 USB_SYSFS = Path("/sys/bus/usb/devices")
 CUPS_PPD = Path("/etc/cups/ppd")
@@ -211,8 +215,7 @@ def connection(uri, backend):
             host = urlsplit(uri).hostname
         except ValueError:
             host = None
-        if host:
-            return "local" if local_host(host) else "network"
+        return "local" if local_host(host) else "network"
     if backend in {"serial", "parallel", "bluetooth"}:
         return "local"
     if backend in {"file", "cups-pdf", "pdf"}:
@@ -220,16 +223,77 @@ def connection(uri, backend):
     return "unknown"
 
 
-def printer_model(queue, uri, backend, link):
-    if link == "usb":
-        if backend == "usb":
-            address = uri.split("://", 1)[-1].partition("?")[0]
-        else:
-            address = uri.split(":/usb/", 1)[-1].partition("?")[0]
-        model = unquote(address.replace("/", " ")).strip()
-        if model:
-            return model, "usb_uri"
+DEFAULT_PORTS = {"socket": 9100, "ipp": 631, "ipps": 631, "lpd": 515,
+                 "http": 80, "https": 443}
 
+
+def endpoint(uri, backend):
+    try:
+        parsed = urlsplit(uri)
+        if backend in {"hp", "hpfax"}:
+            params = dict(parse_qsl(parsed.query))
+            host = params.get("ip") or params.get("hostname") or ""
+            # HPLIP port=1,2,3 selects a logical JetDirect output.
+            port = int(params.get("port", "9100"))
+            if 1 <= port <= 3:
+                port += 9099
+        elif backend in DEFAULT_PORTS:
+            path = unquote(parsed.path).lower()
+            if re.search(r"/(?:printers|classes|queues)(?:/|$)", path):
+                return None
+            host = parsed.hostname or ""
+            port = parsed.port if parsed.port is not None else DEFAULT_PORTS[backend]
+        else:
+            return None
+        host = host.lower()
+        if not host or local_host(host) or not 1 <= port <= 65535:
+            return None
+        if ":" in host:
+            host = str(ipaddress.IPv6Address(host))
+        elif not re.fullmatch(r"[\w.-]+", host):
+            return None
+        return host, port
+    except ValueError:
+        return None
+
+
+def check_services(targets):
+    # DNS may outlive the socket timeout. Daemon workers never delay agent exit.
+    pending = Queue()
+    for target in targets:
+        pending.put(target)
+    results = {}
+    deadline = time.monotonic() + 4
+
+    def worker():
+        while time.monotonic() < deadline:
+            try:
+                target = pending.get_nowait()
+            except Empty:
+                return
+            try:
+                with socket.create_connection(target, timeout=1.5):
+                    results[target] = True
+            except (OSError, ValueError, OverflowError):
+                results[target] = False
+
+    workers = []
+    for _ in range(min(6, len(targets))):
+        thread = Thread(target=worker, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            break
+        workers.append(thread)
+    for thread in workers:
+        thread.join(max(0, deadline - time.monotonic()))
+    for target, rows in targets.items():
+        reachable = results.get(target)
+        for row in rows:
+            row["reachable"] = reachable
+
+
+def printer_model(queue):
     ppd = CUPS_PPD / (queue + ".ppd")
     match = re.search(r'^\*NickName:\s*"([^"\r\n]+)"', read(ppd), re.M)
     return (match.group(1), "ppd") if match else ("", "")
@@ -249,6 +313,7 @@ def cups_queues():
         return status, []
 
     queues = []
+    targets = {}
     for line in result.stdout.splitlines():
         match = re.fullmatch(r"device for ([^/\s]+):\s*(\S.*)", line)
         if not match:
@@ -256,9 +321,19 @@ def cups_queues():
         queue, uri = match.groups()
         backend = uri.partition(":")[0].lower() if ":" in uri else ""
         link = connection(uri, backend)
-        model, source = printer_model(queue, uri, backend, link)
+        if link == "usb":
+            continue  # Physical devices are reported separately by usb_printers().
+        model, source = printer_model(queue)
         queues.append({"queue": queue, "backend": backend, "connection": link,
                        "model": model, "model_source": source})
+        if link in {"network", "discovery"}:
+            row = queues[-1]
+            row.update(host=None, port=None, reachable=None)
+            target = endpoint(uri, backend)
+            if target:
+                row["host"], row["port"] = target
+                targets.setdefault(target, []).append(row)
+    check_services(targets)
     return "ok", queues
 
 
